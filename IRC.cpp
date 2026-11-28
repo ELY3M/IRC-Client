@@ -7437,6 +7437,20 @@ BEGIN_MESSAGE_MAP(COnlineTimerDlg, CDialog)
 END_MESSAGE_MAP()
 
 // ---------------- Main frame: connection, protocol, commands ----------------
+// ---------------- mIRC DLL support (/dll, $dll, $dllcall, mIRC message API) ----------------
+// The documented mIRC DLL ABI: an optional "void __stdcall LoadDll(LOADINFO*)" / "int __stdcall UnloadDll(int)" pair, and any number of
+// "int __stdcall proc(HWND mWnd, HWND aWnd, void* data, void* parms, BOOL show, BOOL nopause)" procedures. Every call into foreign code is
+// wrapped in SEH so a crashing DLL gives a script error instead of taking the whole client down.
+struct MircLoadInfo { DWORD mVersion; HWND mHwnd; BOOL mKeep; BOOL mUnicode; DWORD mBeta; DWORD mBytes; };
+typedef void (__stdcall *PFN_MircLoadDll)(MircLoadInfo*);
+typedef int  (__stdcall *PFN_MircUnloadDll)(int);
+typedef int  (__stdcall *PFN_MircDllProc)(HWND, HWND, void*, void*, BOOL, BOOL);
+static bool SafeDllLoad(FARPROC f, MircLoadInfo* li) { __try { ((PFN_MircLoadDll)f)(li); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+static bool SafeDllUnload(FARPROC f, int why, int& ret) { ret = 1; if (!f) return true; __try { ret = ((PFN_MircUnloadDll)f)(why); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+static bool SafeDllProc(FARPROC f, HWND m, HWND a, void* d, void* pr, BOOL show, BOOL nopause, int& ret) { ret = 0; __try { ret = ((PFN_MircDllProc)f)(m, a, d, pr, show, nopause); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+struct LoadedDll { CString path; HMODULE h = nullptr; bool unicode = false, keep = true; ULONGLONG lastUse = 0; };
+struct DllCallJob { HWND frame; FARPROC proc; HWND aWnd; BOOL show; DWORD bytes; bool unicode; std::vector<BYTE> data, parms; CString path, alias; int netId; };
+
 class CMainFrame : public CMDIFrameWnd {
     std::vector<std::unique_ptr<Net>> m_nets; int m_netSeq = 0; Opts m_defOpts;   // m_defOpts: last-used settings, pre-fills each new Connect dialog
     std::vector<Bookmark> m_bookmarks;   // saved server list (servers.ini)
@@ -8873,6 +8887,34 @@ class CMainFrame : public CMDIFrameWnd {
             return true;
         }
         // ---- Identifier-audit batch: function-style ----
+        if (name == L"dll") {   // $dll(file,proc,data) -> call; $dll(N) / $dll(file) -> list of loaded DLLs (N=0 count)
+            std::vector<CString> p; for (auto& raw : SplitTopLevelCommasParen(rawArgs)) p.push_back(EvalIds(w, raw, params));
+            for (size_t i = 0; i < p.size() && i < 2; i++) p[i].Trim();   // "$dll(hello.dll, SayHello, World)": the space after each comma is not part of the file/proc name
+            if (p.size() == 1) {
+                double d; if (ParseNum(p[0], d)) { int n = (int)d; if (n == 0) val.Format(L"%d", (int)m_dlls.size()); else if (n >= 1 && n <= (int)m_dlls.size()) val = m_dlls[n - 1].path; else val.Empty(); }
+                else { LoadedDll* l = DllFind(DllResolvePath(p[0])); val = l ? l->path : CString(); }
+                return true;
+            }
+            if (p.size() < 2) return false;
+            CString data; for (size_t i = 2; i < p.size(); i++) { if (i > 2) data += L","; data += p[i]; }
+            CString err; if (!DllCall(w, p[0], p[1], data, val, err)) { val.Empty(); if (w) Show(w, err, cPart); }
+            return true;
+        }
+        if (name == L"dllcall") {   // $dllcall(file,alias,proc,data): runs the DLL procedure on a worker thread; the alias is called with the DLL's full filename when it returns. No return value.
+            std::vector<CString> p; for (auto& raw : SplitTopLevelCommasParen(rawArgs)) p.push_back(EvalIds(w, raw, params));
+            if (p.size() < 3) return false;
+            for (size_t i = 0; i < 3; i++) p[i].Trim();
+            CString data; for (size_t i = 3; i < p.size(); i++) { if (i > 3) data += L","; data += p[i]; }
+            CString err; LoadedDll* d = DllEnsure(p[0], err); if (!d) { if (w) Show(w, err, cPart); val.Empty(); return true; }
+            CStringA pn(p[2]); FARPROC f = ::GetProcAddress(d->h, pn); if (!f) { CStringA dec; dec.Format("_%s@24", (LPCSTR)pn); f = ::GetProcAddress(d->h, dec); }
+            if (!f) { if (w) Show(w, L"* $dllcall: procedure '" + p[2] + L"' not found in " + d->path, cPart); val.Empty(); return true; }
+            auto* j = new DllCallJob(); j->frame = m_hWnd; j->proc = f; j->aWnd = (w && w->m_hWnd) ? w->m_hWnd : m_hWnd; j->show = m_silentCmd ? FALSE : TRUE; j->bytes = 8192; j->unicode = d->unicode;
+            j->data.assign(8192, 0); j->parms.assign(8192, 0); DllFill(j->data, d->unicode, data); j->path = d->path; j->alias = p[1]; j->netId = (w && w->net) ? w->net->id : 0;
+            d->lastUse = GetTickCount64();
+            HANDLE th = (HANDLE)_beginthreadex(nullptr, 0, &CMainFrame::DllCallThread, j, 0, nullptr);
+            if (th) ::CloseHandle(th); else delete j;
+            val.Empty(); return true;
+        }
         if (name == L"modinv") {   // $modinv(N,m): modular multiplicative inverse of N mod m, or -1 if none exists
             std::vector<CString> p; for (auto& raw : SplitTopLevelCommasParen(rawArgs)) p.push_back(EvalIds(w, raw, params));
             double a = 0, m = 0; if (p.size() < 2 || !ParseNum(p[0], a) || !ParseNum(p[1], m) || m < 2) { val = L"-1"; return true; }
@@ -8967,7 +9009,7 @@ class CMainFrame : public CMDIFrameWnd {
         }
         if (name == L"lock") { val = L"$false"; return true; }   // $lock(item): no lockable-item feature in this client
         if (name == L"isdde") { CString a = EvalIds(w, rawArgs, params); val = (a.CompareNoCase(L"mIRC") == 0) ? L"$true" : L"$false"; return true; }
-        if (name == L"com" || name == L"vcmd" || name == L"vc" || name == L"dde" || name == L"dll" || name == L"dllcall" || name == L"comcall" || name == L"comval") {
+        if (name == L"com" || name == L"vcmd" || name == L"vc" || name == L"dde" || name == L"comcall" || name == L"comval") {
             // COM / voice commands / DDE / DLL: none of these subsystems exist here. $com/$vcmd/$vc(0) report an empty list; the rest return nothing.
             CString a = EvalIds(w, rawArgs, params); a.Trim();
             val = ((name == L"com" || name == L"vcmd" || name == L"vc") && a == L"0") ? CString(L"0") : CString(); return true;
@@ -15143,6 +15185,16 @@ class CMainFrame : public CMDIFrameWnd {
             Send(net, L"PRIVMSG " + nick + L" :" + CString(wchar_t(1)) + ctcp + CString(wchar_t(1)));
             m_dcc.push_back(std::move(sess));
         }
+        else if (cmd == L"dll") {   // /dll [-u] <filename> [procname] [text] -- calls an mIRC-style DLL procedure (see DllCall), or with -u unloads it
+            CString a = arg; a.Trim();
+            bool unload = false; if (a.Left(2).CompareNoCase(L"-u") == 0 && (a.GetLength() == 2 || a[2] == L' ')) { unload = true; a = a.Mid(2); a.Trim(); }
+            CString file; if (!a.IsEmpty() && a[0] == L'"') { int q = a.Find(L'"', 1); if (q < 0) q = a.GetLength(); file = a.Mid(1, q - 1); a = a.Mid((std::min)(q + 1, a.GetLength())); a.TrimLeft(); } else file = Word(a);
+            if (file.IsEmpty()) { Show(w, L"* Usage: /dll [-u] <filename> <procname> [text]", cPart); return; }
+            if (unload) { if (!DllUnload(file, 0)) Show(w, L"* /dll: " + file + L" is not loaded.", cPart); return; }
+            CString proc = Word(a); a.Trim();
+            if (proc.IsEmpty()) { Show(w, L"* Usage: /dll <filename> <procname> [text]", cPart); return; }
+            CString out, err; if (!DllCall(w, file, proc, a, out, err)) Show(w, err, cPart);
+        }
         else if (cmd == L"dccserver") {   // /dccserver [[+-]scf] [on|off] [port] -- see m_dccServerOn's own comment for this client's chat-only scoping
             CString a = arg; a.Trim();
             while (!a.IsEmpty() && (a.Left(1) == L"+" || a.Left(1) == L"-")) {
@@ -16970,6 +17022,7 @@ class CMainFrame : public CMDIFrameWnd {
         SaveOnlineTimer();
         FlushVars();   // PERF: vars.ini writes are now debounced (see FlushVars()'s own note) -- make sure nothing from the last <500ms is lost on exit
         StopIdentd();
+        DllUnloadAll();   // UnloadDll(2): mIRC is exiting
         CloseSoundChannel(m_waveChan); CloseSoundChannel(m_midiChan); CloseSoundChannel(m_mp3Chan);
         // "If you hold down the Shift key when you quit mIRC, the next time you run it, it will be minimized."
         AfxGetApp()->WriteProfileInt(L"Tray", L"startMinimizedNext", (::GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0);
@@ -19452,6 +19505,121 @@ class CMainFrame : public CMDIFrameWnd {
             return;
         }
     }
+    // ---- mIRC DLL support: see the helper block above CMainFrame for the ABI ----
+    std::vector<LoadedDll> m_dlls;
+    static CString DllText(const std::vector<BYTE>& b, bool uni) {
+        if (uni) { const wchar_t* p = (const wchar_t*)b.data(); size_t n = b.size() / 2, l = 0; while (l < n && p[l]) l++; return CString(p, (int)l); }
+        const char* p = (const char*)b.data(); size_t l = 0; while (l < b.size() && p[l]) l++;
+        int wl = ::MultiByteToWideChar(CP_ACP, 0, p, (int)l, nullptr, 0); CString out; if (wl > 0) { wchar_t* o = out.GetBuffer(wl); ::MultiByteToWideChar(CP_ACP, 0, p, (int)l, o, wl); out.ReleaseBuffer(wl); } return out;
+    }
+    static void DllFill(std::vector<BYTE>& b, bool uni, const CString& t) {
+        std::fill(b.begin(), b.end(), 0);
+        if (uni) { size_t cap = b.size() / 2; if (cap < 1) return; size_t n = (std::min)((size_t)t.GetLength(), cap - 1); memcpy(b.data(), (LPCWSTR)t, n * 2); }
+        else { CStringA a(t); size_t n = (std::min)((size_t)a.GetLength(), b.size() - 1); memcpy(b.data(), (LPCSTR)a, n); }
+    }
+    CString DllResolvePath(CString f) {
+        f.Trim(); if (f.GetLength() >= 2 && f[0] == L'"' && f[f.GetLength() - 1] == L'"') f = f.Mid(1, f.GetLength() - 2);
+        int sl = (std::max)(f.ReverseFind(L'\\'), f.ReverseFind(L'/'));
+        if (f.Find(L'.', sl + 1) < 0) f += L".dll";   // ".dll assumed if no extension"
+        wchar_t full[MAX_PATH]; CString cand[2]; int nc = 0;
+        if (::GetFullPathNameW(f, MAX_PATH, full, nullptr)) cand[nc++] = full;
+        if (!(f.GetLength() >= 2 && (f[1] == L':' || f[0] == L'\\'))) cand[nc++] = ExeDir() + L"\\" + f;
+        for (int i = 0; i < nc; i++) if (::GetFileAttributesW(cand[i]) != INVALID_FILE_ATTRIBUTES) return cand[i];
+        return nc ? cand[0] : f;
+    }
+    LoadedDll* DllFind(const CString& path) { for (auto& d : m_dlls) if (d.path.CompareNoCase(path) == 0) return &d; return nullptr; }
+    // Loads (if needed) and returns the DLL record; calls LoadDll once, on first load, and honours mKeep/mUnicode set by it.
+    LoadedDll* DllEnsure(const CString& file, CString& err) {
+        CString path = DllResolvePath(file);
+        if (LoadedDll* d = DllFind(path)) { d->lastUse = GetTickCount64(); return d; }
+        HMODULE h = ::LoadLibraryW(path);
+        if (!h) { err.Format(L"* /dll: unable to load %s (error %lu)", (LPCWSTR)path, ::GetLastError()); return nullptr; }
+        MircLoadInfo li = {}; li.mVersion = MAKELONG(7, 72); li.mHwnd = m_hWnd; li.mKeep = TRUE; li.mUnicode = FALSE; li.mBeta = 0; li.mBytes = 8192;
+        FARPROC lf = ::GetProcAddress(h, "LoadDll"); if (!lf) lf = ::GetProcAddress(h, "_LoadDll@4");
+        if (lf && !SafeDllLoad(lf, &li)) { ::FreeLibrary(h); err = L"* /dll: LoadDll crashed in " + path; return nullptr; }
+        LoadedDll d; d.path = path; d.h = h; d.unicode = li.mUnicode != 0; d.keep = li.mKeep != 0; d.lastUse = GetTickCount64();
+        m_dlls.push_back(d);
+        return &m_dlls.back();
+    }
+    bool DllUnload(const CString& file, int why) {   // why: 0 = /dll -u, 1 = idle timeout (DLL may refuse), 2 = exiting
+        CString path = DllResolvePath(file);
+        for (size_t i = 0; i < m_dlls.size(); i++) if (m_dlls[i].path.CompareNoCase(path) == 0) {
+            FARPROC uf = ::GetProcAddress(m_dlls[i].h, "UnloadDll"); if (!uf) uf = ::GetProcAddress(m_dlls[i].h, "_UnloadDll@4");
+            int r = 1; SafeDllUnload(uf, why, r);
+            if (why == 1 && r == 0) { m_dlls[i].lastUse = GetTickCount64(); return false; }
+            ::FreeLibrary(m_dlls[i].h); m_dlls.erase(m_dlls.begin() + i); return true;
+        }
+        return false;
+    }
+    void DllUnloadAll() { while (!m_dlls.empty()) DllUnload(m_dlls[0].path, 2); }
+    void DllIdleCheck() {   // mIRC unloads a DLL after ten minutes of non-use (the DLL may veto via UnloadDll(1) returning 0)
+        if (m_dlls.empty()) return; ULONGLONG now = GetTickCount64();
+        for (size_t i = 0; i < m_dlls.size(); i++) if (now - m_dlls[i].lastUse > 600000ULL) { CString p = m_dlls[i].path; DllUnload(p, 1); break; }
+    }
+    // Synchronous call. Returns false on load/crash failure (err filled). out = text for return code 3.
+    bool DllCall(CChatWnd* w, const CString& file, const CString& procName, const CString& dataIn, CString& out, CString& err) {
+        out.Empty();
+        LoadedDll* d = DllEnsure(file, err); if (!d) return false;
+        CStringA pn(procName); FARPROC f = ::GetProcAddress(d->h, pn);
+        if (!f) { CStringA dec; dec.Format("_%s@24", (LPCSTR)pn); f = ::GetProcAddress(d->h, dec); }
+        if (!f) { err = L"* /dll: procedure '" + procName + L"' not found in " + d->path; return false; }
+        bool uni = d->unicode, keep = d->keep; CString path = d->path;
+        std::vector<BYTE> db(8192), pb(8192); DllFill(db, uni, dataIn);
+        int ret = 0; HWND aw = (w && w->m_hWnd) ? w->m_hWnd : m_hWnd;
+        d->lastUse = GetTickCount64();
+        if (!SafeDllProc(f, m_hWnd, aw, db.data(), pb.data(), m_silentCmd ? FALSE : TRUE, TRUE, ret)) { err = L"* /dll: " + procName + L" crashed in " + path; return false; }
+        if (LoadedDll* d2 = DllFind(path)) d2->lastUse = GetTickCount64();
+        CString data = DllText(db, uni), parms = DllText(pb, uni);
+        if (ret == 0) m_halt = true;
+        else if (ret == 2) { CString c = data; c.Trim(); if (!c.IsEmpty()) RunScript(w, std::vector<CString>{ c[0] == L'/' ? c : (L"/" + c) }, parms); }
+        else if (ret == 3) out = data;
+        if (!keep) DllUnload(path, 0);
+        return true;
+    }
+    static unsigned __stdcall DllCallThread(void* arg) {   // $dllcall: the call itself runs here; the alias callback is posted back to the UI thread afterwards
+        std::unique_ptr<DllCallJob> j((DllCallJob*)arg); int ret = 0;
+        std::vector<BYTE> db = j->data, pb = j->parms;
+        SafeDllProc(j->proc, j->frame, j->aWnd, db.data(), pb.data(), j->show, FALSE, ret);
+        CString* done = new CString(j->path + L"\n" + j->alias); ::PostMessage(j->frame, WM_APP + 56, (WPARAM)done, (LPARAM)j->netId);
+        return 0;
+    }
+    afx_msg LRESULT OnDllCallDone(WPARAM wp, LPARAM lp) {
+        std::unique_ptr<CString> s((CString*)wp); int nl = s->Find(L'\n'); CString path = s->Left(nl), alias = s->Mid(nl + 1);
+        Net* net = nullptr; for (auto& n : m_nets) if (n->id == (int)lp) net = n.get(); if (!net && !m_nets.empty()) net = m_nets[0].get();
+        if (net && !alias.IsEmpty()) Dispatch(Status(net), L"/" + alias + L" " + path);
+        return 0;
+    }
+    // mIRC message API (see "sendmessage" in the mIRC help): WM_USER+200 = command, WM_USER+201 = evaluate; the text lives in a shared file mapping named "mIRC" (or "mIRC<lParam>").
+    LRESULT MircMsg(WPARAM wp, LPARAM lp, bool evaluate) {
+        int method = (short)LOWORD(wp); bool ext = (method != -1) && (method & 16); if (method != -1) method &= ~16;
+        if (method == -1) { if ((int)lp == -1) return MAKELONG(7, 72); if ((int)lp == -2) return 1 | 2 | 4 | 8; return 0; }
+        const LRESULT OK = ext ? 0 : 1, FAIL = ext ? 1 : 0;
+        CString nm = lp ? CString(L"mIRC") + CString(std::to_wstring((long long)lp).c_str()) : CString(L"mIRC");
+        HANDLE hm = ::OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, nm); if (!hm) return ext ? 2 | 1 : FAIL;
+        void* view = ::MapViewOfFile(hm, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!view) { ::CloseHandle(hm); return ext ? 2 | 1 : FAIL; }
+        MEMORY_BASIC_INFORMATION mbi = {}; ::VirtualQuery(view, &mbi, sizeof(mbi)); size_t cap = mbi.RegionSize;
+        LRESULT res = OK;
+        if (cap < 4096) res = ext ? 4 | 1 : FAIL;
+        else {
+            bool uni = (method & 8) != 0;
+            std::vector<BYTE> buf((BYTE*)view, (BYTE*)view + cap); CString text = DllText(buf, uni);
+            CChatWnd* w = dynamic_cast<CChatWnd*>(MDIGetActive()); if (!w && !m_nets.empty()) w = Status(m_nets[0].get());
+            if (!w) res = FAIL;
+            else if (evaluate) {
+                CString v = EvalIds(w, text, CString());
+                std::vector<BYTE> ob(cap); DllFill(ob, uni, v); memcpy(view, ob.data(), cap);
+            } else {
+                int m = method & 7;
+                if (m & 2) { if (w->net && w->m_name != L"*status*") Say(w->net, w->m_name, text); else Dispatch(w, text); }
+                else Dispatch(w, text);
+            }
+        }
+        ::UnmapViewOfFile(view); ::CloseHandle(hm);
+        return res;
+    }
+    afx_msg LRESULT OnMircCommand(WPARAM wp, LPARAM lp) { return MircMsg(wp, lp, false); }
+    afx_msg LRESULT OnMircEvaluate(WPARAM wp, LPARAM lp) { return MircMsg(wp, lp, true); }
     afx_msg LRESULT OnDeferredRemoveSock(WPARAM wp, LPARAM) {
         MircSock* target = (MircSock*)wp;
         for (size_t i = 0; i < m_socks.size(); i++) if (m_socks[i].get() == target) { m_socks.erase(m_socks.begin() + i); break; }
@@ -21238,6 +21406,7 @@ class CMainFrame : public CMDIFrameWnd {
     }
     bool m_menuOpen = false;   // true while a TrackPopupMenu is showing; our timer must not touch layout/bars during that
     afx_msg void OnTimer(UINT_PTR id) {
+        DllIdleCheck();
         if (id == 2001) { PlayTick(); return; }   // /play: ticks independently of the UI-refresh timer below, and even while a menu is open
         if (id == 2002) { TimerTick(); return; }   // /timer: same reasoning
         if (id == 2003) { TrayAnimTick(); return; }   // tray icon activity flash: same reasoning
@@ -21645,6 +21814,9 @@ BEGIN_MESSAGE_MAP(CMainFrame, CMDIFrameWnd)
     ON_MESSAGE(WM_APP + 53, OnDccPumpMsg)
     ON_MESSAGE(WM_APP + 54, OnDeferredDeleteWnd)
     ON_MESSAGE(WM_APP + 55, OnDeferredRemoveSock)
+    ON_MESSAGE(WM_APP + 56, OnDllCallDone)
+    ON_MESSAGE(WM_USER + 200, OnMircCommand)
+    ON_MESSAGE(WM_USER + 201, OnMircEvaluate)
     ON_COMMAND(IDM_CONNECT, OnConnectDlg)
     ON_COMMAND(IDM_DISCONNECT, OnDisconnect)
     ON_COMMAND(IDM_CASCADE, OnCascade) 

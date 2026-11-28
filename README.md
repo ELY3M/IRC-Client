@@ -49,6 +49,7 @@ DCC server
 ~~theme colors for text and background~~  
 ~~logging of status and chat - it will have option to disable and enable logging and location of logs~~  
 ~~check update (check git commit rehash against version.h)~~  
+dll loading support
 more commands  
 ircv3 support   
 many more.....  
