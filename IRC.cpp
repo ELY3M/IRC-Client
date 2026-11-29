@@ -8015,6 +8015,7 @@ class CMainFrame : public CMDIFrameWnd {
             l = outLine;
         }
         DebugLine(net, L"->", l);
+        l = FishOutgoing(net, l);   // FiSH: encrypt PRIVMSG/NOTICE/TOPIC bodies for targets that have a key, after PARSELINE:out and just before the wire
         CW2A conv(l, CP_UTF8);
         CStringA u((LPCSTR)conv);
         u += "\r\n";
@@ -16500,7 +16501,7 @@ class CMainFrame : public CMDIFrameWnd {
     // ---- server input ----
     void OnLine(Net* net, const CString& raw) {
         DebugLine(net, L"<-", raw);
-        CString rawLine = raw;
+        CString rawLine = FishIncoming(net, raw);   // FiSH: decrypt "+OK ..." lines first, so PARSELINE and everything after sees plaintext (same position fish_inject.dll sits at: below mIRC's parser)
         FireParselineEvent(Status(net), L"in", rawLine);   // on PARSELINE:in -- fires before this client does ANY parsing of the incoming line (prefix/command/params), so a matching script's $parseline(...) rewrite takes effect for everything below, exactly like real mIRC's "runs before the line is processed" behavior
         CString l = rawLine, prefix, trail; bool hasT = false;
         if (l.Left(1) == L":") { int sp = l.Find(L' '); if (sp < 0) return; prefix = l.Mid(1, sp - 1); l = l.Mid(sp + 1); }
@@ -19506,6 +19507,175 @@ class CMainFrame : public CMDIFrameWnd {
         }
     }
     // ---- mIRC DLL support: see the helper block above CMainFrame for the ABI ----
+    // ================= FiSH 10 (Blowfish) support =================
+    // fish_inject.dll normally hooks Winsock send/recv and OpenSSL's SSL_read/SSL_write inside mIRC and needs mIRC's own OpenSSL DLLs loaded in the process. None of that
+    // exists here (this client has its own sockets and uses Windows SChannel for TLS), so instead the client acts as the "inject" host itself: every incoming/outgoing IRC
+    // line is passed through the same decision logic the real engine uses (ported below), and fish_10.dll's own exported crypto/key routines do the actual work.
+    CString m_fishIni;       // blow.ini path as given to FiSH_SetIniPath
+    CString m_fishErr;       // last problem found while preparing OpenSSL's legacy provider, shown once
+    static bool DllBaseIs(const CString& path, LPCWSTR base) { int sl = (std::max)(path.ReverseFind(L'\\'), path.ReverseFind(L'/')); return path.Mid(sl + 1).CompareNoCase(base) == 0; }
+    LoadedDll* FishDll() { for (auto& d : m_dlls) if (DllBaseIs(d.path, L"fish_10.dll")) return &d; return nullptr; }
+    // fish_10.dll's CBC mode asks OpenSSL 3 for the "legacy" provider (Blowfish moved there); fish_inject.dll used to load it. libcrypto is already in the process because fish_10.dll imports it.
+    void FishLoadLegacyProvider(const CString& fishPath) {
+        HMODULE hc = ::GetModuleHandleW(L"libcrypto-3.dll"); if (!hc) hc = ::GetModuleHandleW(L"libcrypto-3-x64.dll");
+        if (!hc) { m_fishErr = L"* FiSH: libcrypto-3.dll is not loaded (it must sit next to fish_10.dll) - CBC mode will not work."; return; }
+        typedef int (__cdecl *PFN_avail)(void*, const char*); typedef void* (__cdecl *PFN_load)(void*, const char*);
+        PFN_avail av = (PFN_avail)::GetProcAddress(hc, "OSSL_PROVIDER_available"); PFN_load ld = (PFN_load)::GetProcAddress(hc, "OSSL_PROVIDER_load");
+        if (!av || !ld) { m_fishErr = L"* FiSH: this libcrypto has no OSSL_PROVIDER_* (not OpenSSL 3?)."; return; }
+        if (av(nullptr, "legacy")) return;
+        wchar_t mod[MAX_PATH]; ::GetModuleFileNameW(hc, mod, MAX_PATH); CString dir = mod; dir = dir.Left(dir.ReverseFind(L'\\'));
+        CStringA leg(dir + L"\\libcrypto-legacy.dll");
+        if (!ld(nullptr, leg)) m_fishErr = L"* FiSH: could not load the OpenSSL legacy provider " + dir + L"\\libcrypto-legacy.dll - CBC mode will not work (ECB still works).";
+    }
+    // Stand-in for fish_inject.dll's own exports (the real DLL is never loaded -- see above).
+    bool FishInjectShim(CChatWnd* w, const CString& proc, CString& out) {
+        static const wchar_t* ver = L"*** FiSH 10 *** by [c&f]  *** fish_inject: built into this client (no socket injection needed) ***";
+        if (proc.CompareNoCase(L"_callMe") == 0) { if (w) Show(w, CString(ver), cInfo); }
+        else if (proc.CompareNoCase(L"FiSH_GetInjectVersion") == 0) out = ver;
+        else if (proc.CompareNoCase(L"InjectDebugInfo") == 0) { if (w) Show(w, L"*** FiSH inject: built-in engine, fish_10.dll " + CString(FishDll() ? L"loaded" : L"not loaded"), cInfo); }
+        if (!m_fishErr.IsEmpty()) { if (w) Show(w, m_fishErr, cPart); m_fishErr.Empty(); }
+        return true;
+    }
+    static std::string FishU8(const CString& s) { CW2A c(s, CP_UTF8); return std::string((LPCSTR)c); }
+    static CString FishFromU8(const std::string& s) { CA2W c(s.c_str(), CP_UTF8); return CString((LPCWSTR)c); }
+    // one raw call into fish_10.dll: data in/out as bytes. Returns the DLL's return code (-1 if unavailable).
+    int FishCall(const char* proc, std::string& data) {
+        LoadedDll* d = FishDll(); if (!d) return -1;
+        FARPROC f = ::GetProcAddress(d->h, proc); if (!f) return -1;
+        std::vector<BYTE> db(8192, 0), pb(8192, 0); size_t n = (std::min)(data.size(), db.size() - 1); memcpy(db.data(), data.data(), n);
+        int ret = -1; if (!SafeDllProc(f, m_hWnd, m_hWnd, db.data(), pb.data(), FALSE, TRUE, ret)) return -1;
+        size_t l = 0; while (l < db.size() && db[l]) l++; data.assign((const char*)db.data(), l);
+        d->lastUse = GetTickCount64();
+        return ret;
+    }
+    bool FishIniBool(const char* key, bool def) { std::string d = std::string(key) + (def ? " 1" : " 0"); if (FishCall("INI_GetBool", d) != 3) return def; return d != "0"; }
+    bool FishSectionBool(const std::string& net, const std::string& contact, const char* key, bool def) { std::string d = net + " " + contact + " " + key + (def ? " 1" : " 0"); if (FishCall("INI_GetSectionBool", d) != 3) return def; return d != "0"; }
+    std::string FishKey(const std::string& net, const std::string& contact) { std::string d = net + " " + contact; if (FishCall("FiSH_GetKey10", d) != 3) return ""; return d; }
+    CString FishIniString(LPCWSTR key, LPCWSTR def) { wchar_t b[1024] = {0}; ::GetPrivateProfileStringW(L"FiSH", key, def, b, 1023, m_fishIni); return b; }
+    static std::string FishRTrim(std::string s) { while (!s.empty() && (s.back() == ' ' || s.back() == '\r' || s.back() == '\n')) s.pop_back(); return s; }
+    // blow.ini marks like  " 12$chr(183)"  : only $+ and $chr(N) are understood (same as FiSH's own SimpleMIRCParser)
+    static CString FishMark(const CString& in) {
+        CString out; int n = in.GetLength();
+        for (int i = 0; i < n; i++) {
+            if (in[i] == L'$' && i + 1 < n && in[i + 1] == L'+') { if (!out.IsEmpty() && out[out.GetLength() - 1] == L' ') out.Truncate(out.GetLength() - 1); i += 1; if (i + 1 < n && in[i + 1] == L' ') i++; continue; }
+            if (in[i] == L'$' && in.Mid(i + 1, 4).CompareNoCase(L"chr(") == 0) { int e = in.Find(L')', i + 5); if (e > 0) { int c = _wtoi(in.Mid(i + 5, e - i - 5)); if (c > 0) { out += (wchar_t)c; i = e; continue; } } }
+            out += in[i];
+        }
+        return out;
+    }
+    CString FishNetName(Net* net) { return net ? net->network : CString(); }
+    // ---- incoming: port of fish_10.dll's _OnIncomingIRCLine ----
+    CString FishIncoming(Net* net, const CString& raw) {
+        if (!net || !FishDll() || m_fishIni.IsEmpty()) return raw;
+        if (raw.IsEmpty() || (raw[0] != L':' && raw[0] != L'@')) return raw;
+        std::string in = FishU8(raw);
+        if (in.find("+OK ") == std::string::npos && in.find("mcps ") == std::string::npos) return raw;
+        if (!FishIniBool("process_incoming", true)) return raw;
+        bool hasTag = in[0] == '@'; size_t afterTag = 0;
+        if (hasTag) { size_t p = in.find(" :"); if (p == std::string::npos) return raw; afterTag = p + 1; }
+        std::string tag = in.substr(0, afterTag), line = FishRTrim(in.substr(afterTag));
+        size_t cmdPos = line.find(' '), tmpPos = std::string::npos, msgPos = std::string::npos; std::string cmd, contact, message;
+        if (cmdPos == std::string::npos) return raw;
+        while (cmdPos < line.size() && line[cmdPos] == ' ') cmdPos++;
+        tmpPos = line.find(' ', cmdPos); if (tmpPos == std::string::npos) return raw;
+        while (tmpPos + 1 < line.size() && line[tmpPos + 1] == ' ') tmpPos++;
+        cmd = line.substr(cmdPos, tmpPos - cmdPos);
+        msgPos = line.find(" :", tmpPos + 1); if (msgPos == std::string::npos) return raw;
+        msgPos += 2; message = line.substr(msgPos);
+        if (cmd.empty() || message.empty()) return raw;
+        if (message.find("+OK ") == std::string::npos && message.find("mcps ") == std::string::npos) return raw;
+        enum { C_PRIVMSG = 1, C_ACTION, C_NOTICE, C_332, C_TOPIC, C_322 } type;
+        if (!_stricmp(cmd.c_str(), "PRIVMSG")) type = C_PRIVMSG; else if (!_stricmp(cmd.c_str(), "NOTICE")) type = C_NOTICE; else if (cmd == "332") type = C_332;
+        else if (!_stricmp(cmd.c_str(), "TOPIC")) type = C_TOPIC; else if (cmd == "322") type = C_322; else return raw;
+        std::string leading, trailing;
+        if (type == C_322 || type == C_332 || type == C_TOPIC) {
+            size_t tp = line.rfind(" #", msgPos);
+            if (tp != std::string::npos && tp >= cmdPos + cmd.size()) { tp++; size_t e = line.find(' ', tp + 1); if (e != std::string::npos) contact = line.substr(tp, e - tp); }
+            if (type == C_322 && !message.empty() && message[0] == '[') { size_t e = message.find("] +OK "); if (e != std::string::npos) { leading = message.substr(0, e + 2); message.erase(0, e + 2); } }
+        } else {
+            contact = line.substr(tmpPos + 1, msgPos - 2 - tmpPos - 1);
+            if (!contact.empty()) {
+                switch (contact[0]) {
+                case '&': if (contact.size() > 1 && contact[1] == '#') { contact.erase(0, 1); break; }   // group notice to protected ops, not a server-local channel
+                    /* fall through */
+                case '#': break;
+                case '@': case '+': case '%': case '~': contact.erase(0, 1); break;
+                default: { size_t bang = line.find('!'); contact = bang != std::string::npos ? line.substr(1, bang - 1) : std::string(); }
+                }
+            }
+        }
+        if (contact.empty()) return raw;
+        if (type == C_PRIVMSG && message.find("\x01" "ACTION ") == 0) { message.erase(0, 8); if (!message.empty() && message.back() == 0x01) message.pop_back(); type = C_ACTION; }
+        if (message.find("+OK ") == 0) message.erase(0, 4); else if (message.find("mcps ") == 0) message.erase(0, 5); else return raw;
+        size_t sp = message.find(' '); if (sp != std::string::npos) { trailing = message.substr(sp); message.erase(sp); }
+        std::string netName = FishU8(FishNetName(net)), key = FishKey(netName, contact);
+        if (key.empty()) return raw;
+        bool cbc = _strnicmp(key.c_str(), "cbc:", 4) == 0;
+        if (cbc && !message.empty() && message[0] != '*') { key.erase(0, 4); cbc = false; }                 // silent fallback to old style
+        else if (!cbc && !message.empty() && message[0] == '*') cbc = true;                                // auto-enable new style
+        std::string cipher = message; if (cbc && !cipher.empty() && cipher[0] == '*') cipher.erase(0, 1);
+        std::string d = "raw_bytes " + key + " +OK " + (cbc ? "*" : "") + cipher;
+        bool cut = !cbc && cipher.size() >= 12 && (cipher.size() % 12) != 0;
+        std::string newMsg;
+        if (FishCall("FiSH_DecryptMsg10", d) != 3) return raw;
+        static const std::string FAILED = "=[FiSH: DECRYPTION FAILED!]=";
+        bool failed = d.size() >= FAILED.size() && d.compare(d.size() - FAILED.size(), FAILED.size(), FAILED) == 0;
+        if (failed) newMsg = cipher + FAILED;
+        else {
+            newMsg = d;
+            if (cut && !newMsg.empty() && newMsg.back() == '&') { newMsg.pop_back(); newMsg += "\x02&\x02"; }
+            if (type == C_PRIVMSG && newMsg.compare(0, 8, "\x01" "ACTION ") == 0) { newMsg.erase(0, 8); if (!newMsg.empty() && newMsg.back() == 0x01) newMsg.pop_back(); type = C_ACTION; }
+            newMsg += trailing;
+            bool defMark = !FishIniString(L"mark_encrypted", L"").IsEmpty();
+            if (FishSectionBool(netName, contact, "mark_encrypted", defMark)) {
+                int pos = (int)::GetPrivateProfileIntW(L"FiSH", L"mark_position", 0, m_fishIni);   // 1 = append, 2 = prepend, 0 = off
+                if (pos == 1 || pos == 2) {
+                    CString mw = FishIniString(L"mark_encrypted", L""); std::string bytes; bool all8 = true;
+                    for (int i = 0; i < mw.GetLength(); i++) { if (mw[i] > 0xFF) { all8 = false; break; } bytes += (char)mw[i]; }
+                    CString mark = mw;
+                    if (all8 && !bytes.empty() && ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.c_str(), (int)bytes.size(), nullptr, 0) > 0) mark = FishFromU8(bytes);   // the .ini was UTF-8
+                    std::string m = FishU8(FishMark(mark)); if (pos == 1) newMsg += m; else newMsg.insert(0, m);
+                }
+            }
+        }
+        std::string out = tag + line.substr(0, msgPos) + (type == C_ACTION ? "\x01" "ACTION " : "") + leading + newMsg + (type == C_ACTION ? "\x01" : "");
+        return FishFromU8(out);
+    }
+    // ---- outgoing: port of _OnOutgoingIRCLine ----
+    CString FishOutgoing(Net* net, const CString& lineIn) {
+        if (!net || !FishDll() || m_fishIni.IsEmpty() || lineIn.IsEmpty()) return lineIn;
+        if (!FishIniBool("process_outgoing", true)) return lineIn;
+        std::string in = FishU8(lineIn); bool hasTag = in[0] == '@'; size_t afterTag = 0;
+        if (hasTag) { size_t p = in.find(' '); if (p == std::string::npos) return lineIn; afterTag = p + 1; }
+        enum { P = 1, CP, N, CN, T } type; const char* a = in.c_str() + afterTag;
+        if (!_strnicmp(a, "PRIVMSG ", 8)) type = P; else if (!_strnicmp(a, "CPRIVMSG ", 9)) type = CP; else if (!_strnicmp(a, "NOTICE ", 7)) type = N;
+        else if (!_strnicmp(a, "CNOTICE ", 8)) type = CN; else if (!_strnicmp(a, "TOPIC ", 6)) type = T; else return lineIn;
+        if ((type == N || type == CN) && !FishIniBool("encrypt_notice", false)) return lineIn;
+        std::string tag = in.substr(0, afterTag), line = in.substr(afterTag);
+        size_t tp = line.find(' '); if (tp == std::string::npos) return lineIn; tp++;
+        size_t mp = line.find(" :", tp); if (mp == std::string::npos) return lineIn;
+        std::string target = line.substr(tp, mp - tp);
+        if (type == CP || type == CN) { size_t s2 = target.find(' '); if (s2 != std::string::npos) target = target.substr(0, s2); }
+        std::string message = FishRTrim(line.substr(mp + 2)); if (message.empty()) return lineIn;
+        std::string netName = FishU8(FishNetName(net));
+        if (type == T && !FishSectionBool(netName, target, "encrypt_topic", false)) return lineIn;
+        if ((type == N || type == CN) && message.compare(0, 2, "DH") == 0) return lineIn;   // never encrypt the DH1080 key exchange
+        bool action = false;
+        if (message[0] == 0x01) {
+            if (message.compare(0, 8, "\x01" "ACTION ") != 0 || !FishIniBool("encrypt_action", false)) return lineIn;
+            message = message.substr(8, message.size() - 8 - 1); action = true;
+        }
+        std::string key = FishKey(netName, target); if (key.empty()) return lineIn;
+        std::string plainPfx = FishU8(FishIniString(L"plain_prefix", L"+p "));
+        std::string out;
+        if (!plainPfx.empty() && message.compare(0, plainPfx.size(), plainPfx) == 0) out = tag + line.substr(0, mp + 2) + message.substr(plainPfx.size());
+        else {
+            std::string d = "raw_bytes " + key + " " + message;
+            if (FishCall("FiSH_EncryptMsg10", d) != 3) return lineIn;
+            out = tag + line.substr(0, mp + 2) + (action ? "\x01" "ACTION +OK " : "+OK ") + d + (action ? "\x01" : "");
+        }
+        return FishFromU8(out);
+    }
     std::vector<LoadedDll> m_dlls;
     static CString DllText(const std::vector<BYTE>& b, bool uni) {
         if (uni) { const wchar_t* p = (const wchar_t*)b.data(); size_t n = b.size() / 2, l = 0; while (l < n && p[l]) l++; return CString(p, (int)l); }
@@ -19532,10 +19702,11 @@ class CMainFrame : public CMDIFrameWnd {
     LoadedDll* DllEnsure(const CString& file, CString& err) {
         CString path = DllResolvePath(file);
         if (LoadedDll* d = DllFind(path)) { d->lastUse = GetTickCount64(); return d; }
-        HMODULE h = ::LoadLibraryW(path);
+        HMODULE h = ::LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);   // ALTERED_SEARCH_PATH: the DLL's own folder is searched for ITS dependencies (e.g. fish_10.dll -> libcrypto-3.dll), like mIRC does
         if (!h) { err.Format(L"* /dll: unable to load %s (error %lu)", (LPCWSTR)path, ::GetLastError()); return nullptr; }
         MircLoadInfo li = {}; li.mVersion = MAKELONG(7, 72); li.mHwnd = m_hWnd; li.mKeep = TRUE; li.mUnicode = FALSE; li.mBeta = 0; li.mBytes = 8192;
         FARPROC lf = ::GetProcAddress(h, "LoadDll"); if (!lf) lf = ::GetProcAddress(h, "_LoadDll@4");
+        if (DllBaseIs(path, L"fish_10.dll")) { lf = nullptr; FishLoadLegacyProvider(path); }   // see the FiSH block below: its LoadDll only registers with fish_inject.dll's socket hooks, which this client replaces with its own built-in engine
         if (lf && !SafeDllLoad(lf, &li)) { ::FreeLibrary(h); err = L"* /dll: LoadDll crashed in " + path; return nullptr; }
         LoadedDll d; d.path = path; d.h = h; d.unicode = li.mUnicode != 0; d.keep = li.mKeep != 0; d.lastUse = GetTickCount64();
         m_dlls.push_back(d);
@@ -19559,7 +19730,10 @@ class CMainFrame : public CMDIFrameWnd {
     // Synchronous call. Returns false on load/crash failure (err filled). out = text for return code 3.
     bool DllCall(CChatWnd* w, const CString& file, const CString& procName, const CString& dataIn, CString& out, CString& err) {
         out.Empty();
+        if (DllBaseIs(DllResolvePath(file), L"fish_inject.dll")) return FishInjectShim(w, procName, out);
         LoadedDll* d = DllEnsure(file, err); if (!d) return false;
+        if (procName.CompareNoCase(L"FiSH_SetIniPath") == 0 && DllBaseIs(d->path, L"fish_10.dll")) m_fishIni = dataIn;
+        if (!m_fishErr.IsEmpty()) { if (w) Show(w, m_fishErr, cPart); m_fishErr.Empty(); }
         CStringA pn(procName); FARPROC f = ::GetProcAddress(d->h, pn);
         if (!f) { CStringA dec; dec.Format("_%s@24", (LPCSTR)pn); f = ::GetProcAddress(d->h, dec); }
         if (!f) { err = L"* /dll: procedure '" + procName + L"' not found in " + d->path; return false; }
